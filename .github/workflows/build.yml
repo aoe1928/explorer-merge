@@ -9,7 +9,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build with Windows .NET Framework
+      - name: Install stable Rust
+        run: rustup default stable
+      - name: Build Rust executable
         shell: powershell
         run: .\Build.ps1
       - name: Safety-policy tests
@@ -18,4 +20,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ExplorerMerge
-          path: dist/ExplorerMerge.exe
+          path: |
+            dist/ExplorerMerge.exe
+            LICENSE
+            THIRD-PARTY-NOTICES.txt
+            assets/LICENSE.md
+            README*.md

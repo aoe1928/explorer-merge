@@ -34,6 +34,31 @@ namespace ExplorerMerge
         [DllImport("shell32.dll")] internal static extern uint ILGetSize(IntPtr pidl);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode)] internal static extern int SetCurrentProcessExplicitAppUserModelID(string id);
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Rect { internal int Left, Top, Right, Bottom; }
+        [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+        [DllImport("user32.dll")] internal static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+        [DllImport("user32.dll")] internal static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+        [DllImport("user32.dll", EntryPoint="SystemParametersInfoW")] internal static extern bool GetPrimaryWorkArea(uint action, uint unused, out Rect area, uint flags);
+
+        internal static bool CenterOnPrimary(IntPtr hwnd)
+        {
+            var previous = SetThreadDpiAwarenessContext(new IntPtr(-4));
+            try
+            {
+                ShowWindow(hwnd, 9);
+                if (IsZoomed(hwnd)) ShowWindow(hwnd, 9);
+                Rect area, window;
+                if (!GetPrimaryWorkArea(0x30, 0, out area, 0) || !GetWindowRect(hwnd, out window)) return false;
+                int width = Math.Min(window.Right - window.Left, area.Right - area.Left);
+                int height = Math.Min(window.Bottom - window.Top, area.Bottom - area.Top);
+                if (width <= 0 || height <= 0) return false;
+                return SetWindowPos(hwnd, IntPtr.Zero, area.Left + (area.Right - area.Left - width) / 2,
+                    area.Top + (area.Bottom - area.Top - height) / 2, width, height, 0x14);
+            }
+            finally { if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous); }
+        }
+
         internal static string ClassName(IntPtr hwnd)
         {
             var text = new StringBuilder(256);

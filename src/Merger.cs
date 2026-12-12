@@ -18,6 +18,11 @@ namespace ExplorerMerge
     // still exists unchanged, and every corresponding destination tab is verified.
     static class MergePolicy
     {
+        internal static IntPtr Destination(IList<IntPtr> eligible, ILookup<IntPtr, Tab> groups, bool preferMostTabs)
+        {
+            // OrderByDescending is stable, so ties keep the frontmost eligible window.
+            return preferMostTabs ? eligible.OrderByDescending(w => groups[w].Count()).First() : eligible[0];
+        }
         internal static bool SameTabs(IList<Tab> expected, IList<Tab> actual)
         {
             return expected.Count > 0 && expected.Count == actual.Count &&
@@ -35,18 +40,20 @@ namespace ExplorerMerge
     }
     sealed class Merger : IDisposable
     {
-        object shell, windows;
+        readonly object shell;
+        readonly IShellWindows windows;
         readonly Dictionary<IntPtr, object> browsers = new Dictionary<IntPtr, object>();
         internal int FolderReads;
 #if TESTING
         internal Action BeforeCopyVerificationForTest;
+        internal Action<int> BeforeCloseCheckForTest;
 #endif
         internal int ClosedWindows, CopiedTabs, SkippedWindows;
         internal readonly List<string> Errors = new List<string>();
         internal Merger()
         {
             shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application", true));
-            windows = ((dynamic)shell).Windows();
+            windows = (IShellWindows)((IShellDispatch)shell).Windows();
         }
         static void Release(object value)
         {
@@ -72,12 +79,16 @@ namespace ExplorerMerge
             object document = null, folder = null, item = null;
             try
             {
-                if ((bool)((dynamic)browser).Busy) return null;
+                var web = (IWebBrowser2)browser;
+                if (web.Busy) return null;
                 FolderReads++;
-                document = ((dynamic)browser).Document;
-                folder = ((dynamic)document).Folder;
-                item = ((dynamic)folder).Self;
-                string path = (string)((dynamic)item).Path;
+                document = web.Document;
+                if (document == null) return null;
+                folder = ((IShellFolderViewDual)document).Folder;
+                if (folder == null) return null;
+                item = ((IFolder2)folder).Self;
+                if (item == null) return null;
+                string path = ((IFolderItem)item).Path;
                 if (String.IsNullOrEmpty(path)) return null;
                 return new Tab { Handle = handle, Window = Native.GetAncestor(handle, 2), Path = path,
                     Pidl = includePidl ? Native.ItemIdList(item) : null };
@@ -88,13 +99,13 @@ namespace ExplorerMerge
         {
             var result = new List<Tab>();
             var selected = onlyWindows == null ? null : new HashSet<IntPtr>(onlyWindows);
-            int count = (int)((dynamic)windows).Count;
+            int count = windows.Count;
             for (int i = 0; i < count; i++)
             {
                 object browser = null;
                 try
                 {
-                    browser = ((dynamic)windows).Item(i);
+                    browser = windows.Item(i);
                     if (browser == null) continue;
                     IntPtr handle = TabHandle(browser);
                     if (selected != null && !selected.Contains(Native.GetAncestor(handle, 2))) continue;
@@ -110,16 +121,14 @@ namespace ExplorerMerge
                 }
                 catch (COMException) { }
                 catch (InvalidCastException) { }
-                catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { }
                 finally { Release(browser); }
             }
             return result;
         }
-        object FindBrowser(IntPtr handle)
+        object FindBrowser(IntPtr handle, int count)
         {
             object cached;
             if (browsers.TryGetValue(handle, out cached)) return cached;
-            int count = (int)((dynamic)windows).Count;
             // New ShellWindows entries normally appear at the end. Do not read
             // unrelated folder contents merely to locate a new tab's COM object.
             for (int i = count - 1; i >= 0; i--)
@@ -128,7 +137,7 @@ namespace ExplorerMerge
                 bool matched = false;
                 try
                 {
-                    browser = ((dynamic)windows).Item(i);
+                    browser = windows.Item(i);
                     if (browser == null) continue;
                     try { matched = TabHandle(browser) == handle; }
                     catch (COMException) { }
@@ -152,7 +161,6 @@ namespace ExplorerMerge
             try { return Read(browser, handle, includePidl); }
             catch (COMException) { return null; }
             catch (InvalidCastException) { return null; }
-            catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { return null; }
         }
         List<Tab> ReadKnown(IEnumerable<Tab> tabs)
         {
@@ -175,10 +183,12 @@ namespace ExplorerMerge
             internal IntPtr Handle, Destination;
             internal Tab Verified;
         }
-        PendingCopy BeginCopy(Tab source, IntPtr destination)
+        PendingCopy BeginCopy(Tab source, IntPtr destination, HashSet<IntPtr> expected)
         {
+            int entries = windows.Count;
             var before = Native.Tabs(destination);
-            if (before.Count == 0) throw new InvalidOperationException("Destination is unavailable.");
+            if (before.Count == 0 || !expected.SetEquals(before))
+                throw new InvalidOperationException("Destination tabs changed.");
             // Explorer has no documented create-tab API. Never inject global keys.
             if (!Native.PostMessage(before[0], 0x111, new IntPtr(0xA21B), IntPtr.Zero))
                 throw new InvalidOperationException("Explorer rejected the new-tab request.");
@@ -187,12 +197,19 @@ namespace ExplorerMerge
             object browser = null;
             while (timer.ElapsedMilliseconds < 8000)
             {
-                var newHandles = Native.Tabs(destination).Except(before).ToList();
-                if (newHandles.Count > 1) throw new InvalidOperationException("Tabs changed during merging. Please retry without interacting with Explorer.");
+                var current = Native.Tabs(destination);
+                var newHandles = current.Except(before).ToList();
+                if (newHandles.Count > 1 || current.Count != before.Count + newHandles.Count ||
+                    (added != IntPtr.Zero && !newHandles.Contains(added)))
+                    throw new InvalidOperationException("Tabs changed during merging. Please retry without interacting with Explorer.");
                 if (newHandles.Count == 1)
                 {
                     added = newHandles[0];
-                    browser = FindBrowser(added);
+                    // Registration lags behind HWND creation. A simultaneous close
+                    // can mask growth, so fall back to matching handles after a delay.
+                    int count = windows.Count;
+                    if (count > entries || timer.ElapsedMilliseconds >= 800)
+                        browser = FindBrowser(added, count);
                     if (browser != null) break;
                 }
                 Pause();
@@ -201,7 +218,9 @@ namespace ExplorerMerge
                 throw new TimeoutException("Explorer did not register the new tab.");
             // A PIDL is passed as a SAFEARRAY of bytes, avoiding URL interpretation
             // of #, %, Unicode, UNC paths and shell namespace folders.
-            ((dynamic)browser).Navigate2((object)source.Pidl);
+            if (!expected.Add(added) || !expected.SetEquals(Native.Tabs(destination)))
+                throw new InvalidOperationException("Destination tabs changed before navigation.");
+            ((IWebBrowser2)browser).Navigate2(source.Pidl);
             return new PendingCopy { Source = source, Handle = added, Destination = destination };
         }
         void WaitForCopies(List<PendingCopy> pending)
@@ -224,16 +243,20 @@ namespace ExplorerMerge
             // Leave both original and destination open on any uncertain outcome.
             throw new TimeoutException("The new tab could not be verified. Original window was kept open.");
         }
-        internal void Merge(List<IntPtr> requested)
+        internal void Merge(List<IntPtr> requested, bool preferMostTabs = false)
         {
             var visible = Native.Windows();
             if (requested != null) visible = requested.Where(h => visible.Contains(h)).Distinct().ToList();
             if (visible.Count < 2) return;
             var initial = Snapshot(visible);
-            var eligible = visible.Where(w => Complete(w, initial.Where(t => t.Window == w).ToList())).ToList();
+            var groups = initial.ToLookup(t => t.Window);
+            var eligible = visible.Where(w => Complete(w, groups[w].ToList())).ToList();
             SkippedWindows += visible.Count - eligible.Count;
             if (eligible.Count < 2) return;
-            IntPtr destination = eligible[0];
+            IntPtr destination = MergePolicy.Destination(eligible, groups, preferMostTabs);
+            var expected = new HashSet<IntPtr>(groups[destination].Select(t => t.Handle));
+            var sources = eligible.Where(w => w != destination).ToList();
+            var closing = new List<IntPtr>();
             bool wasMaximized = Native.IsZoomed(destination);
             // Minimize rather than disable redraw: a crash cannot leave the
             // Explorer frame invisible or permanently unable to repaint.
@@ -241,13 +264,13 @@ namespace ExplorerMerge
             try
             {
                 var pending = new List<PendingCopy>();
-                foreach (var sourceWindow in eligible.Skip(1))
+                foreach (var sourceWindow in sources)
                 {
-                    var originals = initial.Where(t => t.Window == sourceWindow).ToList();
+                    var originals = groups[sourceWindow].ToList();
                     var now = ReadKnown(originals);
                     if (!Complete(sourceWindow, now) || !MergePolicy.SameTabs(originals, now))
                         throw new InvalidOperationException("Source tabs changed before merging.");
-                    foreach (var original in originals) pending.Add(BeginCopy(original, destination));
+                    foreach (var original in originals) pending.Add(BeginCopy(original, destination, expected));
                 }
                 // Folder loads overlap. No source is closed until every requested
                 // copy has reached its expected location.
@@ -255,41 +278,44 @@ namespace ExplorerMerge
                 if (BeforeCopyVerificationForTest != null) BeforeCopyVerificationForTest();
 #endif
                 WaitForCopies(pending);
-                foreach (var sourceWindow in eligible.Skip(1))
+                foreach (var sourceWindow in sources)
                 {
-                    var originals = initial.Where(t => t.Window == sourceWindow).ToList();
+#if TESTING
+                    if (BeforeCloseCheckForTest != null) BeforeCloseCheckForTest(closing.Count);
+#endif
+                    var originals = groups[sourceWindow].ToList();
                     var copies = pending.Where(p => p.Source.Window == sourceWindow).Select(p => p.Verified).ToList();
                     var current = ReadKnown(originals.Concat(copies));
                     var sourceNow = current.Where(t => t.Window == sourceWindow).ToList();
                     if (!Complete(sourceWindow, sourceNow) || !MergePolicy.SameTabs(originals, sourceNow) ||
-                        !MergePolicy.CopiesMatch(originals, copies, current))
+                        !MergePolicy.CopiesMatch(originals, copies, current) ||
+                        !expected.SetEquals(Native.Tabs(destination)))
                         throw new InvalidOperationException("Tabs changed during verification. Original window was kept open.");
                     // SC_CLOSE is the title-bar Close action. WM_CLOSE and the
                     // shell automation Quit method can close only the active tab.
                     if (!Native.PostMessage(sourceWindow, 0x112, new IntPtr(0xF060), IntPtr.Zero))
                         throw new InvalidOperationException("Explorer rejected the window-close request.");
-                    var timer = Stopwatch.StartNew();
-                    while (Native.IsWindow(sourceWindow) && timer.ElapsedMilliseconds < 5000) Pause();
-                    if (Native.IsWindow(sourceWindow)) throw new TimeoutException("Explorer kept the source window open.");
-                    foreach (var original in originals)
-                    {
-                        object closed;
-                        if (browsers.TryGetValue(original.Handle, out closed)) Release(closed);
-                        browsers.Remove(original.Handle);
-                    }
-                    ClosedWindows++;
+                    closing.Add(sourceWindow);
                 }
             }
             catch (Exception e)
             {
-                SkippedWindows += eligible.Skip(1).Count(Native.IsWindow);
                 Errors.Add(e is COMException ? "Explorer communication failed; remaining source windows kept." : e.Message);
             }
             finally
             {
+                // Wait once for verified requests, including those already posted
+                // if verification failed for a later source. Never resend a close.
+                var timer = Stopwatch.StartNew();
+                while (closing.Any(Native.IsWindow) && timer.ElapsedMilliseconds < 5000) Pause();
+                int remaining = closing.Count(Native.IsWindow);
+                ClosedWindows += closing.Count - remaining;
+                SkippedWindows += sources.Count - closing.Count + remaining;
+                if (remaining != 0) Errors.Add("Explorer kept a source window open.");
                 if (Native.IsWindow(destination))
                 {
-                    Native.ShowWindow(destination, wasMaximized ? 3 : 9);
+                    if (Errors.Count != 0) Native.ShowWindow(destination, wasMaximized ? 3 : 9);
+                    else if (!Native.CenterOnPrimary(destination)) Errors.Add("Could not center the merged Explorer window.");
                     Native.SetForegroundWindow(destination);
                 }
             }
